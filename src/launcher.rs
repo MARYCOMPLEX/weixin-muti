@@ -1,11 +1,15 @@
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::handles::{find_wechat_processes, unlock_single_instance_locks};
-use crate::winapi::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, read_reg_string};
+use crate::winapi::{
+    AllowSetForegroundWindow, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, bring_process_window_to_front, is_process_alive, read_reg_string,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -108,6 +112,11 @@ fn spawn_one(exe: &Path, profile_root: Option<&Path>, profile_tag: Option<&str>)
     if let Some(parent) = exe.parent() {
         cmd.current_dir(parent);
     }
+    // 脱离当前控制台并独立进程组，避免关闭启动器黑框时影响新微信或被遮挡
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
 
     if let Some(root) = profile_root {
         let appdata = root.join("AppData");
@@ -125,7 +134,28 @@ fn spawn_one(exe: &Path, profile_root: Option<&Path>, profile_tag: Option<&str>)
     let child = cmd
         .spawn()
         .map_err(|e| format!("启动 {} 失败: {}", exe.display(), e))?;
-    Ok(child.id())
+    let pid = child.id();
+    unsafe {
+        AllowSetForegroundWindow(pid);
+    }
+    Ok(pid)
+}
+
+/// 等待新微信窗口出现并尝试将其置顶到前台，返回 (是否存活, 是否找到并前置了可见窗口)
+pub fn wait_and_focus_window(pid: u32, max_wait_ms: u64) -> (bool, bool) {
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms.max(800));
+    let mut focused = false;
+    while Instant::now() < deadline {
+        if !is_process_alive(pid) {
+            return (false, false);
+        }
+        if bring_process_window_to_front(pid) {
+            focused = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    (is_process_alive(pid), focused)
 }
 
 pub fn launch_instances(opts: &LaunchOptions) -> Result<(), String> {
@@ -191,7 +221,22 @@ pub fn launch_instances(opts: &LaunchOptions) -> Result<(), String> {
                 };
 
                 let pid = spawn_one(&exe, profile_root.as_deref(), profile_tag.as_deref())?;
-                println!("[OK]   已启动第 {}/{} 个新微信实例 (PID={})", i + 1, count, pid);
+                println!("[OK]   已启动第 {}/{} 个新微信实例 (PID={})，正在等待登录窗口弹出...", i + 1, count, pid);
+
+                let (alive, focused) = wait_and_focus_window(pid, opts.wait_ms);
+                if !alive {
+                    eprintln!(
+                        "[WARN] 新实例 PID={} 启动后很快退出。若仍未弹出新窗口，请右键以管理员身份运行本程序，或先执行 inspect 查看新锁句柄。",
+                        pid
+                    );
+                } else if focused {
+                    println!("[OK]   新微信登录窗口已弹出并置顶 (PID={})", pid);
+                } else {
+                    println!(
+                        "[OK]   新微信实例正在运行中 (PID={})，请留意桌面或任务栏/右下角微信图标。",
+                        pid
+                    );
+                }
 
                 // 如果还要继续开下一个实例，等待当前刚拉起的实例初始化出它的锁，再循环释放
                 if i + 1 < count {

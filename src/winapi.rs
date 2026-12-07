@@ -106,12 +106,23 @@ pub type NtQueryObjectFn = unsafe extern "system" fn(
     ReturnLength: *mut u32,
 ) -> NTSTATUS;
 
+pub type HWND = *mut c_void;
+pub type LPARAM = isize;
+pub type WNDENUMPROC = Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>;
+
+pub const DETACHED_PROCESS: DWORD = 0x0000_0008;
+pub const CREATE_NEW_PROCESS_GROUP: DWORD = 0x0000_0200;
+pub const SW_SHOW: i32 = 5;
+pub const SW_RESTORE: i32 = 9;
+pub const STILL_ACTIVE: DWORD = 259;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub fn GetLastError() -> DWORD;
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
     pub fn DuplicateHandle(
         hSourceProcessHandle: HANDLE,
         hSourceHandle: HANDLE,
@@ -140,6 +151,18 @@ unsafe extern "system" {
         dwFlags: DWORD,
     ) -> DWORD;
     pub fn GetConsoleProcessList(lpdwProcessList: *mut DWORD, dwProcessCount: DWORD) -> DWORD;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    pub fn AllowSetForegroundWindow(dwProcessId: DWORD) -> BOOL;
+    pub fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
+    pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
+    pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
+    pub fn IsIconic(hWnd: HWND) -> BOOL;
+    pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
+    pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn BringWindowToTop(hWnd: HWND) -> BOOL;
 }
 
 #[link(name = "advapi32")]
@@ -309,4 +332,55 @@ pub fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<Str
         wide.push(u16::from_le_bytes([data[2 * i], data[2 * i + 1]]));
     }
     Some(wide_slice_to_string(&wide))
+}
+
+pub fn is_process_alive(pid: u32) -> bool {
+    let Some(h) = SafeHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+    else {
+        return false;
+    };
+    let mut code: DWORD = 0;
+    let ok = unsafe { GetExitCodeProcess(h.raw(), &mut code) };
+    ok != 0 && code == STILL_ACTIVE
+}
+
+/// 尝试将指定 PID 的可见顶层窗口带到前台，避免新微信躲在后台被遮挡
+pub fn bring_process_window_to_front(target_pid: u32) -> bool {
+    struct SearchCtx {
+        pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+        let mut win_pid: DWORD = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        if win_pid == ctx.pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+            ctx.found = hwnd;
+            return 0; // 找到后停止枚举
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        pid: target_pid,
+        found: ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut SearchCtx) as LPARAM);
+    }
+    if !ctx.found.is_null() {
+        unsafe {
+            if IsIconic(ctx.found) != 0 {
+                ShowWindow(ctx.found, SW_RESTORE);
+            } else {
+                ShowWindow(ctx.found, SW_SHOW);
+            }
+            BringWindowToTop(ctx.found);
+            SetForegroundWindow(ctx.found);
+        }
+        true
+    } else {
+        false
+    }
 }

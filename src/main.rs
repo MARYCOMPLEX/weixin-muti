@@ -210,16 +210,23 @@ fn launched_from_explorer() -> bool {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let from_explorer = launched_from_explorer();
+    let res = run();
+    let exit_code = match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("[ERROR] {}", e);
-            if launched_from_explorer() {
-                eprintln!("\n按回车键退出...");
-                let mut line = String::new();
-                let _ = std::io::stdin().read_line(&mut line);
-            }
             ExitCode::FAILURE
         }
+    };
+
+    // 如果是从资源管理器直接双击启动，停住窗口显示完整结果，避免黑框一闪而过被误以为闪退
+    if from_explorer {
+        println!();
+        println!("操作已结束，按回车键关闭此窗口...");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
     }
+
+    exit_code
 }

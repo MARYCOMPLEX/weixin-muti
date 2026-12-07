@@ -1,6 +1,6 @@
 [package]
 name = "weixin-multi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Non-invasive Windows multi-instance launcher & lock inspector for WeChat / Weixin (3.x & 4.x)"
 
