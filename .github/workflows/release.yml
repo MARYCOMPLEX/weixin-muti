@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag cannot be empty"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $bin = "target/x86_64-pc-windows-msvc/release/weixin-multi.exe"
+          $dist = "dist"
+          $stage = "$dist/stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $exeOut = "$dist/weixin-multi-$tag-windows-x86_64.exe"
+          $zipOut = "$dist/weixin-multi-$tag-windows-x86_64.zip"
+
+          Copy-Item $bin $exeOut
+          Copy-Item $bin "$stage/weixin-multi.exe"
+          Copy-Item README.md "$stage/README.md"
+          Copy-Item LICENSE "$stage/LICENSE"
+
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipOut -Force
+
+          $hashes = @(
+            Get-FileHash -Algorithm SHA256 $exeOut
+            Get-FileHash -Algorithm SHA256 $zipOut
+          ) | ForEach-Object {
+            "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))"
+          }
+          $hashes | Set-Content -Path "$dist/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "$dist/SHA256SUMS.txt"
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $assets = @(
+            "dist/weixin-multi-$tag-windows-x86_64.exe",
+            "dist/weixin-multi-$tag-windows-x86_64.zip",
+            "dist/SHA256SUMS.txt"
+          )
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag 2>&1 | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            gh release create $tag @assets `
+              --target "${{ github.sha }}" `
+              --title "weixin-multi $tag" `
+              --generate-notes
+          } else {
+            gh release create $tag @assets `
+              --title "weixin-multi $tag" `
+              --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

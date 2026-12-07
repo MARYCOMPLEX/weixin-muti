@@ -1,0 +1,11 @@
+[package]
+name = "weixin-multi"
+version = "0.1.0"
+edition = "2024"
+description = "Non-invasive Windows multi-instance launcher & lock inspector for WeChat / Weixin (3.x & 4.x)"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
